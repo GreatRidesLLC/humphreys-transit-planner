@@ -287,7 +287,7 @@ export const ROUTES = {
     note:"PDF-sourced (15 July 2023 Pedestrian Gate poster). Split shift — morning + late-afternoon peaks only, no midday service.",
     stops:["Pedestrian Gate","Provider Grill DFAC","SLQs (12200s Block)","Eighth Army HQ","Corps of Engineers","Pacific Victors Chapel","Commissary","LTG Maude Hall (9th St)","Spartan DFAC"] },
   GREEN: { id:"GREEN", name:"Green Route",  color:"#2e8b57", freq:15,
-    verified:true,
+    verified:true, loop:true,
     days:"Mon–Sun", hours:"Mon–Fri 0700–2200 · Sat–Sun 0700–2300",
     schedule:[
       { dow:[1,2,3,4,5], from:"07:00", to:"22:00", freq:15 },
@@ -534,9 +534,71 @@ function searchSchedule(stopSched, ref, step) {
   return null;
 }
 
+// The nearest stops before and after `idx` on R that have a transcribed
+// timetable, as { up, down } of { sched, dist } (dist in stops). On a loop
+// both directions wrap, so a single timed stop is both `up` and `down`.
+function pdfAnchors(R, idx) {
+  const timed = ROUTE_SCHEDULE_INDEX[R.id];
+  let up = null, down = null;
+  if (!timed) return { up, down };
+  R.stops.forEach((s, j) => {
+    if (j === idx || !timed[s]) return;
+    const before = R.loop ? stopDistance(R, j, idx) : (j < idx ? idx - j : 0);
+    const after  = R.loop ? stopDistance(R, idx, j) : (j > idx ? j - idx : 0);
+    if (before && (!up || before < up.dist)) up = { sched: timed[s], dist: before };
+    if (after && (!down || after < down.dist)) down = { sched: timed[s], dist: after };
+  });
+  return { up, down };
+}
+
+function nearestTime(sched, t) {
+  const a = searchSchedule(sched, t, +1), b = searchSchedule(sched, t, -1);
+  if (!a || !b) return a || b;
+  return (a - t) <= (t - b) ? a : b;
+}
+
+// Estimated time at the stop for the bus that is at the primary timed stop
+// at `t`. Between two timed stops it interpolates along that bus's real
+// run (the downstream time nearest to 2 min/stop is taken as the same bus);
+// with only one side, or no plausible match, it is 2 min per stop.
+const MATCH_SLACK_MIN = 15;
+function estimateAt(up, down, t) {
+  if (!up) return subMin(t, 2 * down.dist);
+  const fallback = addMin(t, 2 * up.dist);
+  if (!down) return fallback;
+  const hops = up.dist + down.dist;
+  const tB = nearestTime(down.sched, addMin(t, 2 * hops));
+  if (!tB || tB <= t || Math.abs(tB - addMin(t, 2 * hops)) > MATCH_SLACK_MIN * 60000) return fallback;
+  return addMin(t, Math.round(((tB - t) / 60000) * up.dist / hops));
+}
+
+// A stop with no timetable of its own is estimated from the timed stops on
+// either side of it on the same route (see pdfAnchors / estimateAt).
+// Anchoring at :00 instead put Green's Law Enforcement Center ~22 min early
+// on Sundays (Tally feedback, 2026-11-29). Falls back to the :00 anchor when
+// the route has no timed stop or the timed stop's PDF doesn't cover that day.
+const ANCHOR_SEARCH_MIN = 180;
 function anchoredHeuristic(R, stop, ref, step) {
   const idx = R.stops.indexOf(stop);
   if (idx < 0) return null;
+  const { up, down } = pdfAnchors(R, idx);
+  const prim = up || down;
+  // A PDF with no column for a day the route runs would roll the search to
+  // another day; on a day the route doesn't run, rolling over is correct.
+  const runsToday = !R.schedule || R.schedule.some(w => w.dow.includes(ref.getDay()));
+  if (!prim || (runsToday && !pickDayType(ref.getDay(), Object.keys(prim.sched)))) {
+    return colonZeroHeuristic(R, idx, ref, step);
+  }
+  let t = searchSchedule(prim.sched, subMin(ref, step * ANCHOR_SEARCH_MIN), step);
+  for (let i = 0; t && i < 500; i++) {
+    const est = estimateAt(up, down, t);
+    if (step > 0 ? est >= ref : est <= ref) return est;
+    t = searchSchedule(prim.sched, addMin(t, step), step);
+  }
+  return colonZeroHeuristic(R, idx, ref, step);
+}
+
+function colonZeroHeuristic(R, idx, ref, step) {
   const offsetMin = idx * 2;
   let probe = new Date(ref);
   for (let i = 0; i < 200; i++) {
@@ -562,8 +624,8 @@ function anchoredHeuristic(R, stop, ref, step) {
 
 // `verified` is a property of the route, but a transcribed per-stop timetable
 // only exists for the stops the PDF actually covered — Green is verified yet
-// only Bus Terminal has real times, every other Green stop is still the :00
-// anchor estimate. Callers deciding whether to show "14:30" or "~14:30" must
+// only Bus Terminal and Pedestrian Gate have real times; every other Green
+// stop is estimated from them (anchoredHeuristic). Callers deciding whether to show "14:30" or "~14:30" must
 // read `source` here rather than R.verified, or they will overstate half the
 // network's precision.
 export const departureSource = (R, stop) =>
