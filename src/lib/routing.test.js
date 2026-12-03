@@ -3,7 +3,8 @@ import {
   ROUTES, ALL_STOPS, STOP_ROUTES, STOP_ALIASES,
   inService, serviceEndToday,
   nextScheduledDeparture, prevScheduledDeparture,
-  nextDeparture, freqAt, nextServiceStart,
+  nextDeparture,
+  prevDeparture, freqAt, nextServiceStart,
   findTrips, walkableTrip,
   haversineMeters, walkMinutes, walkLegInfo,
   STOP_COORDS, nearestStopTo,
@@ -774,14 +775,51 @@ describe("nextDeparture source", () => {
   });
 
   it("uses the active window's freq, not the route default", () => {
-    // Green is 15 min Mon-Fri but 30 min at the weekend. Desiderio ATC Tower
-    // is stops[2] → 4-min offset; from Sat 14:10 the :00-anchored 30-min
-    // heuristic lands on 14:34, not 14:19.
+    // Green is 15 min Mon-Fri but 30 min at the weekend.
     expect(freqAt(ROUTES.GREEN, monAt(14, 10))).toBe(15);
     expect(freqAt(ROUTES.GREEN, satAt(14, 10))).toBe(30);
-    const d = nextDeparture(ROUTES.GREEN, "Desiderio ATC Tower", satAt(14, 10));
-    expect(d.time.getHours()).toBe(14);
-    expect(d.time.getMinutes()).toBe(34);
+  });
+});
+
+describe("heuristic departures anchored on timed stops", () => {
+  const hm = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const sunAt = (h, m) => new Date(2026, 10, 29, h, m);
+  const G = ROUTES.GREEN;
+
+  it("puts Law Enforcement Center between Pedestrian Gate and Bus Terminal (Tally 2026-11-29)", () => {
+    // Sunday PDF: Pedestrian Gate :24/:54, Bus Terminal :00/:30. LEC is the
+    // 3rd of 4 stops from Pedestrian Gate back to Bus Terminal, so ~:29/:59 —
+    // the old :00 anchor said :06/:36, while the bus was still at the gate.
+    const d = nextDeparture(G, "Law Enforcement Center (DES)", sunAt(19, 0));
+    expect(d.source).toBe("heuristic");
+    expect(hm(d.time)).toBe("19:29");
+    expect(hm(prevDeparture(G, "Law Enforcement Center (DES)", sunAt(19, 50)).time)).toBe("19:29");
+  });
+
+  it("interpolates between the two timed stops on weekdays too", () => {
+    // Mon: Pedestrian Gate 10:09 → Bus Terminal 10:15.
+    const d = nextDeparture(G, "Law Enforcement Center (DES)", monAt(10, 7));
+    expect(hm(d.time)).toBe("10:14");
+  });
+
+  it("keeps one Green bus in order around the loop", () => {
+    // From Bus Terminal 19:00 the bus reaches Pedestrian Gate at 19:24 and is
+    // back at Bus Terminal for 19:30, so every stop falls in that order.
+    const bt = G.stops.indexOf("Bus Terminal");
+    const order = [...G.stops.slice(bt), ...G.stops.slice(0, bt)];
+    let last = sunAt(18, 59);
+    for (const s of order) {
+      const d = nextDeparture(G, s, sunAt(19, 0));
+      expect(d.time >= last, `${s} ${hm(d.time)} after ${hm(last)}`).toBe(true);
+      last = d.time;
+    }
+    expect(hm(last)).toBe("19:29");
+  });
+
+  it("rolls to the next service day on a day the route does not run", () => {
+    // Brown runs Fri + Sat only; on a Sunday the next bus is Friday's.
+    const d = nextDeparture(ROUTES.BROWN, "Eighth Army HQ", sunAt(19, 0));
+    expect(d.time.getDay()).toBe(5);
   });
 });
 
